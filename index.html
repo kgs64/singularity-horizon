@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#030405">
+<title>视界 · Singularity</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;overflow:hidden;background:#010104;color:#dffffb;font:13px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+canvas{display:block;position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+nav{position:fixed;bottom:max(env(safe-area-inset-bottom),4.4vh);left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;transition:opacity .55s;white-space:nowrap;user-select:none}
+button{display:grid;place-items:center;background:none;border:0;color:inherit;opacity:.75;width:40px;height:40px;cursor:pointer;border-radius:50%;transition:background .22s,opacity .22s;touch-action:manipulation}
+button:hover,button:focus-visible{opacity:1;background:#9eddff1a;outline:1px solid #c2eaff44}
+svg{fill:none;stroke:currentColor;stroke-width:1.55;stroke-linecap:round;stroke-linejoin:round;width:19px;height:19px}
+span{padding:0 15px 0 9px;letter-spacing:1.5px;color:#daf9ffbb;font-size:12px;border-right:1px solid #ffffff33;line-height:17px;margin-right:5px}
+.idle nav:not(:focus-within){opacity:0;pointer-events:none}
+.idle canvas{cursor:none}
+#notice{position:fixed;left:8%;right:8%;bottom:12%;text-align:center;line-height:1.8}
+#notice:empty,[hidden]{display:none}
+@media(max-width:510px){nav{gap:2px}span{font-size:11px;letter-spacing:.6px;padding:0 10px 0 0}}
+</style>
+<canvas aria-label="黑洞与代码粒子。拖动或用方向键转动视角，加减键缩放，空格暂停，C 切换配色，R 复位，F 全屏。"></canvas>
+<nav aria-label="镜头控制">
+<span id="hint">拖动环视　滚轮缩放</span>
+<button id="play" title="暂停 / 播放  ·  空格" aria-label="暂停"><svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg></button>
+<button id="palette" title="青蓝 / 琥珀  ·  C" aria-label="切换琥珀色"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor"/></svg></button>
+<button id="reset" title="复位  ·  R" aria-label="复位"><svg viewBox="0 0 24 24"><path d="M4 4v6h6M4.4 10A8 8 0 1 1 6 17"/></svg></button>
+<button id="full" title="全屏  ·  F" aria-label="全屏"><svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg></button>
+</nav>
+<div id="notice" role="status"></div>
+<script>
+'use strict';
+// Standalone WebGL 2 scene. No external resources. All fields are made at startup.
+const $=s=>document.querySelector(s), screenCanvas=$('canvas'),notice=$('#notice');
+const gl=screenCanvas.getContext('webgl2',{alpha:false,antialias:false,depth:false,stencil:false});
+const PI=Math.PI,clamp=(x,a,b)=>Math.max(a,Math.min(x,b));
+let seed=83719;
+function random(){seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296}
+const prefix=`#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 uv;
+out vec4 frag;
+const float PI=3.14159265359;
+const float TAU=6.28318530718;
+float sat(float x){return clamp(x,0.,1.);}
+float sq(float x){return x*x;}
+mat2 rot(float a){float c=cos(a),s=sin(a);return mat2(c,s,-s,c);}
+`;
+function program(code,vertex){
+ const p=gl.createProgram();
+ function compile(type,source){
+  const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));
+  gl.attachShader(p,s);gl.deleteShader(s)
+ }
+ compile(gl.VERTEX_SHADER,vertex||`#version 300 es
+ out vec2 uv;
+ void main(){uv=vec2((gl_VertexID<<1)&2, gl_VertexID&2);gl_Position=vec4(uv*2.-1.,0.,1.);}`);
+ compile(gl.FRAGMENT_SHADER,prefix+code);gl.linkProgram(p);
+ if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));
+ return {p,loc:{}}
+}
+function texture(w,h,data=null,type=gl.UNSIGNED_BYTE,wrap=false,format=gl.RGBA){
+ const t=gl.createTexture(),T=gl.TEXTURE_2D;
+ gl.bindTexture(T,t);
+ gl.texParameteri(T,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+ gl.texParameteri(T,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+ for(const axis of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(T,axis,wrap?gl.REPEAT:gl.CLAMP_TO_EDGE);
+ const internal=type===gl.HALF_FLOAT?(format===gl.RED?gl.R16F:gl.RGBA16F):(format===gl.RG?gl.RG8:gl.RGBA8);
+ gl.texImage2D(T,0,internal,w,h,0,format,type,data);
+ return {w,h,t}
+}
+function mip(map){
+ const T=gl.TEXTURE_2D;gl.bindTexture(T,map.t);gl.generateMipmap(T);
+ gl.texParameteri(T,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);return map
+}
+function target(w,h,wrap=false){
+ const a=texture(w,h,null,gl.UNSIGNED_BYTE,wrap);a.f=gl.createFramebuffer();
+ gl.bindFramebuffer(gl.FRAMEBUFFER,a.f);
+ gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,a.t,0);
+ if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw Error("Framebuffer");
+ return a
+}
+function pass(shader,out,maps,uniforms={},count=0){
+ gl.useProgram(shader.p);gl.bindFramebuffer(gl.FRAMEBUFFER,out?out.f:null);
+ gl.viewport(0,0,out?out.w:screenCanvas.width,out?out.h:screenCanvas.height);
+ const loc=name=>shader.loc[name]??(shader.loc[name]=gl.getUniformLocation(shader.p,name));
+ let i=0;
+ for(const k in maps){
+  gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,maps[k].t);gl.uniform1i(loc(k),i++)
+ }
+ for(const k in uniforms){
+  const v=uniforms[k];if(typeof v==='number')gl.uniform1f(loc(k),v);else gl['uniform'+v.length+'fv'](loc(k),v)
+ }
+ if(count)gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,10,count);else gl.drawArrays(gl.TRIANGLES,0,3)
+}
+// Orbit table. In Schwarzschild-radius units, u = 1/r, u'' = 1.5u² - u.
+// Rays start at infinity. Store the inverse radius as a function of impact and angle.
+// Concentrate samples near the unstable circular orbit. Row zero stores escape angles.
+function orbitTable(){
+ const W=2048,H=768,bc=Math.sqrt(6.75),t=new Uint16Array(W*(H+1));
+ const f=new Float32Array(1),bits=new Uint32Array(f.buffer);
+ function half(x){f[0]=x;return x<.00006104?0:((bits[0]+4096)>>>13)-114688}
+ const step=3*PI/(H-1),acc=u=>1.5*u*u-u;
+ for(let x=0;x<W;x++){
+  const k=x/(W-1)*2-1,b=bc+(k<0?bc:32-bc)*k*Math.abs(k);
+  let u=0,v=1/Math.max(b,.001),end=0;
+  for(let j=1;j<H;j++){
+   const a=acc(u),m=acc(u+v*step*.5),n=acc(u+v*step*.5+a*step*step*.25);
+   const prev=u;
+   u+=v*step+(a+m+n)*step*step/6;
+   v+=(a+2*m+2*n+acc(prev+v*step+m*step*step*.5))*step/6;
+   if(u<0){end=step*(j-1+prev/(prev-u));break}
+   if(u>=1){for(let l=j;l<H;l++)t[(l+1)*W+x]=half(1);break}
+   t[(j+1)*W+x]=half(u)
+  }
+  t[x]=half(end>0?end-PI:0)
+ }
+ // Invert each radial slice. The shader uses the same null orbits to
+ // place emissive particles and to sample the background from the camera.
+ const inv=new Uint8Array(513*256*2);
+ gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+ const impact=x=>{const f=x/(W-1)*2-1;return bc+f*Math.abs(f)*(f<0?bc:32-bc)};
+ for(let y=0;y<256;y++){
+  const desired=half(1/(2.3*Math.pow(22/2.3,y/255)));
+  for(let j=1;j<=512;j++){
+   const offset=(j+1)*W;
+   let lo=0,hi=W-1;
+   while(hi>lo+1){
+    const mid=(lo+hi)>>1;
+    if(t[offset+mid]>desired)lo=mid;else hi=mid;
+   }
+   const f=(t[offset+lo]-desired)/Math.max(1,t[offset+lo]-t[offset+hi]);
+   const b=Math.round(65535*impact(lo+clamp(f,0,1))/24);
+   const i=2*(y*513+j);
+   inv[i]=b>>8;inv[i+1]=b&255;
+  }
+ }
+ return [texture(W,H+1,t,gl.HALF_FLOAT,false,gl.RED),texture(513,256,inv,gl.UNSIGNED_BYTE,false,gl.RG)]
+}
+const noiseSource=`
+uniform sampler2D grain;
+vec2 noise(vec2 p){
+ vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+ return textureLod(grain,(i+f+.5)/256.,0.).rg-.5;
+}
+vec2 fractal(vec2 p){
+ vec2 a=vec2(0);float amp=.62;
+ for(int i=0;i<7;i++){a+=noise(p)*amp;p=p*2.+vec2(7.21,9.2);amp*=.565;}
+ return a;
+}
+`;
+// A periodic field in (orbital longitude, log radius). The four channels carry
+// braided streams at different scales, filament ridges and irregular opacity.
+const gasSource=noiseSource.replace("/256.", "/vec2(32.,256.)")+`
+void main(){
+ vec2 q=uv*vec2(32.,256.);
+ vec2 warp=fractal(q*vec2(1.,.125));
+ vec2 w=q+warp*vec2(.35,4.5);
+ vec2 a=fractal(w*vec2(1.,.5));
+ w.y+=a.x*1.25;
+ vec2 b=fractal(w*vec2(1.,2.));
+ vec2 c=fractal((w+vec2(0.,b.y*.32))*vec2(1.,6.));
+ float line=exp(-abs(c.x+.25*b.x)*10.);
+ frag=vec4(.5+a.x,.5+b.x,.5+c.y,.15+line*.72+warp.y*.35);
+}`;
+// Render a faint all-sky dust field and starlight once. Longitudes wrap at 2π.
+const skySource=noiseSource+`
+float hash(vec2 p){vec3 p3=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}
+vec3 stars(vec2 q,float s,float density){
+ vec2 p=q*s,cell=floor(p);
+ float h=hash(cell+34.);
+ vec2 d=fract(p)-.5-.69*vec2(hash(cell)-.5,hash(cell+21.3)-.5);
+ float mag=pow(hash(cell+91.),8.);
+ float r=length(d)*4096./s;
+ float a=exp(-r*r/(.33+mag*.51))+.067*mag*exp(-r*.62);
+ vec3 tint=mix(vec3(.5,.73,1.),vec3(1.,.73,.52),hash(cell-19.));
+ return (h<density?1.:0.)*a*(.08+mag*1.55)*tint;
+}
+void main(){
+ vec2 q=uv*vec2(1.,.5);
+ vec2 p=q*256.;
+ vec2 n=fractal(p*.0625),b=fractal(p*.25+n*1.9);
+ vec2 dust=fractal(p*1.+b*1.5);
+ float y=q.y-.25+.072*sin(12.56637*q.x+1.)+.027*n.x;
+ float band=exp(-abs(y)*17.);
+ float cloud=pow(sat(.47+n.x*.58+b.x*.61+dust.y*.27),3.);
+ float occult=exp(-abs(y+b.y*.023)*67.);
+ vec3 sky=vec3(.00065,.001,.0023)+vec3(.024,.042,.075)*cloud*(.25+band*1.9);
+ sky+=vec3(.026,.014,.008)*band*sq(.4+n.y*.48+dust.x*.18);
+ sky*=1.-occult*.85;
+ vec3 s=stars(q,512.,.16)+stars(q,256.,.23)+stars(q,128.,.32)+stars(q,64.,.64)*2.;
+ sky+=s*(.31+band*.57)*(1.-occult*.7);
+ frag=vec4(sqrt(sky*.5),1.);
+}`;
+// Reconstruct the primary image and two winding orders by intersecting the
+// ray plane with the accretion plane, then shade front to back.
+const sceneSource=`
+uniform sampler2D orbits,gas,sky,field,alphabet;
+uniform vec2 res;
+uniform float clock,tilt,roll,az,zoom;
+const float BC=2.598076211;
+vec3 starPatch(vec3 r){
+ vec2 st=vec2(atan(r.x,-r.z)/TAU+.5,asin(clamp(r.y,-1.,1.))/PI+.5);
+ vec2 du=dFdx(st),dv=dFdy(st);
+ du.x-=round(du.x);dv.x-=round(dv.x);
+ vec3 c=textureGrad(sky,st,du*.61,dv*.61).rgb;
+ return c*c;
+}
+vec3 stars(float esc,vec2 dir,float impact){
+
+ float a=esc+PI-atan(impact*.106);
+ vec3 r=vec3(dir*sin(a),cos(a));
+ r.yz=rot(-tilt)*r.yz;
+ r.xz=rot(az)*r.xz;
+ // A rotated second chart covers the poles and the longitude seam.
+ vec3 primary=starPatch(r);
+ vec3 polar=starPatch(vec3(r.y,r.x,-r.z));
+ float mixFactor=max(smoothstep(.66,.92,abs(r.y)),smoothstep(.74,.98,r.z));
+ return mix(primary,polar,mixFactor)*2.12*smoothstep(BC+.12,BC+1.65,impact);
+}
+vec4 stream(float rad,float phi,float t,float lod){
+ float omega=.088*pow(3.9/rad,1.46);
+ float k=t*.085;
+ float dt=fract(k),et=fract(k+.5);
+ float l=log(rad);
+ vec2 a=vec2(phi+omega*(dt-.5)/.085-.093*l,.31*l+.004*dt);
+ vec2 b=vec2(phi+omega*(et-.5)/.085-.093*l+.48,.31*l+.004*et+.23);
+ float w=sq(sin(PI*dt));
+ vec4 fields=mix(textureLod(gas,b,lod),textureLod(gas,a,lod),w);
+ return .5+(fields-.5)*inversesqrt(.12+.88*(w*w+sq(1.-w)));
+}
+vec4 disc(float r,float lon,float speed,float level,float gain){
+ if(r<2.35||r>19.)return vec4(0);
+ float l=log(r);
+ vec4 d=stream(r,lon,clock,level);
+ float spin=clock*.006;
+ vec4 fine=textureLod(gas,vec2(lon+.11*l+spin,.79*l+spin*.08),level+1.);
+ vec4 broad=textureLod(gas,vec2(lon+spin*3.-.25*l,.062*l+.002*clock),level-1.);
+ float knot=smoothstep(.48,.94,broad.y)*smoothstep(.48,.87,d.x);
+ float stria=knot*.75+(d.x-.5)*1.24+(d.y-.5)*.93+(d.z-.5)*.74+(d.w-.42)*.68
+             +(fine.y-.5)*.67+(broad.x-.5)*1.23;
+ float irregular=.26*(broad.x-.5)+.13*(d.x-.5);
+ float fall=smoothstep(2.28,4.05,r+irregular)*(1.-smoothstep(10.,18.,r+2.*irregular));
+ float temp=pow(3.72/r,.94);
+ float beaming=1.+.306*speed*sqrt(3.5/r);
+ float heat=temp*pow(beaming,.76)*(.99+.33*stria);
+ float power=fall*pow(temp,3.67)*pow(beaming,2.2)*exp2(stria*2.3);
+ float alpha=fall*sat(.92+.15*stria);
+ vec3 plasma=mix(vec3(.036,.072,.57),vec3(.016,.74,.98),smoothstep(.19,1.05,heat));
+ plasma=mix(plasma,vec3(.81,1.,.99),smoothstep(1.03,1.86,heat));
+ return vec4(plasma*power*gain*(.17+.37*pow(sat(d.w),4.)),alpha);
+}
+void main(){
+ vec2 xy=(gl_FragCoord.xy-.5*res)/min(res.y,res.x*.98);
+ xy.y+=.059;
+ vec2 p=rot(-roll)*xy*(14.2/zoom);
+ float b=max(length(p),.00001);
+ vec2 n=p/b;
+ float x=(b-BC)/(b<BC?BC:32.-BC);
+ float u=(.5+.5*sign(x)*sqrt(abs(x)))*(2047./2048.)+.5/2048.;
+ float esc=textureLod(orbits,vec2(u,.5/769.),0.).r;
+ vec3 color=stars(esc,n,b);
+ float trans=1.;
+ float si=sin(tilt),co=cos(tilt);
+ float a=atan(si,-co*n.y);
+ float lon=atan(n.x*sin(a),cos(a)*co-n.y*sin(a)*si)/TAU-az/TAU;
+ float speed=-n.x*co;
+ float px=14.2/min(res.y,res.x*.98)/zoom;
+ for(int k=2;k>=0;--k){
+  float phi=a+PI*float(k);
+  float invR=textureLod(orbits,vec2(u,(1.5+767.*phi/(3.*PI))/769.),0.).r;
+  float r=1./max(invR,.0001);
+  float du=abs(dFdx(lon)),dv=abs(dFdy(lon));
+  float footprint=max(min(du,abs(du-1.)),min(dv,abs(dv-1.)));
+  float level=log2(max(.5,fwidth(invR)*r*455.+footprint*745.));
+  vec4 light=disc(r,lon+.5*float(k),speed,level,k==0?1.07:k==1?.38:.8);
+  light*=1.-smoothstep(21.,28.,b);
+  if(k==0)trans*=1.-light.a;
+  color=color*(1.-light.a)+light.rgb;
+ }
+ float d=abs(b-BC),width=max(px*.79,.004);
+ float ring=exp(-sq(d/width))*.014/width+exp(-d*25.)*.091+exp(-d*7.)*.045;
+ float t=atan(p.y,p.x);
+ float th=t-clock*.25;
+ float pos=th/TAU*164.;
+ float j=floor(pos);
+ float seed=fract(sin(mod(j,164.)*54.71+3.)*185.76);
+ float pulse=.5+.5*sin(11.*th+sin(3.*t-clock)*2.);
+ float digit=floor(19.*seed);
+ float rad=(b-BC-.139)/.189+.5;
+ vec2 tc=vec2(mod(digit,8.)*256.+32.*(1.-fract(pos)),floor(digit/8.)*64.+(1.-clamp(rad,0.,1.))*64.);
+ float ink=textureLod(alphabet,tc/2048.,max(0.,log2(320.*px))).r;
+ float bright=smoothstep(.25,.75,seed*.53+pulse*.56);
+ ink*=smoothstep(.0,.15,rad)*(1.-smoothstep(.81,1.,rad));
+ float mask=.38+.62*smoothstep(-.6,.32,sin(5.*t-clock*2.)+.42*sin(33.*t-clock*8.));
+ color+=vec3(.23,.89,1.)*ring*trans*(1.+.45*speed)*mask*.7;
+ color+=vec3(.12,.9,1.)*trans*ink*(.037+bright*(.26+seed*1.28));
+ color+=vec3(.18,.86,1.)*trans*exp(-sq((b-BC-.045)/width))*.7*pow(1.-pulse,6.);
+ vec3 signals=texture(field,uv).rgb;
+ color+=signals*3.13;
+ // Store square-root encoded radiance to keep smooth dark tones on RGBA8.
+ frag=vec4(sqrt(max(color,vec3(0.))*.085),1.);
+}`;
+// Multi-scale light scattering. Diffuse only the luminous regions.
+const blurSource=`
+uniform sampler2D src;
+uniform vec2 pixel;
+uniform float first;
+void main(){
+ vec3 c=vec3(0);
+ for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
+   vec3 v=texture(src,uv+pixel*vec2(x,y)).rgb;
+   float w=float((2-abs(x))*(2-abs(y)))/16.;
+   c+=v*v*w*mix(1.,smoothstep(.025,.15,v.g),first);
+ }
+ frag=vec4(sqrt(c),1.);
+}`;
+const finishSource=`
+uniform vec2 res;
+uniform float zoom;
+uniform sampler2D src,b0,b1,b2,b3,b4,b5,b6,grain;
+uniform float amber;
+vec3 linearize(vec3 c){return c*c/.085;}
+void main(){
+ vec3 c=linearize(texture(src,uv).rgb);
+ vec3 haze=linearize(texture(b0,uv).rgb)*.09
+          +linearize(texture(b1,uv).rgb)*.07
+          +linearize(texture(b2,uv).rgb)*.055
+          +linearize(texture(b3,uv).rgb)*.053
+          +linearize(texture(b4,uv).rgb)*.062
+          +linearize(texture(b5,uv).rgb)*.084
+          +linearize(texture(b6,uv).rgb)*.093;
+ c+=haze*vec3(.32,.82,1.)*(.04+.96*smoothstep(1.87,2.98,length((uv-.5)*res/min(res.y,res.x*.98)+vec2(0,.059))*14.2/zoom));
+ c*=1.02*(1.-.65*dot(uv-.5,uv-.5));
+ if(amber>.5){
+   vec3 fire=vec3(.73*c.b+.58*c.g,.59*c.g+.21*c.r,.39*c.r+.042*c.g);
+   c=mix(c,fire,amber);
+ }
+ vec3 col=clamp((c*(2.51*c+.03))/(c*(2.43*c+.59)+.14),0.,1.);
+ col=pow(col,vec3(.46));
+ col+=(texture(grain,gl_FragCoord.xy/256.).r-.5)*(.009+.021*col.r);
+ frag=vec4(col,1.);
+}`;
+// Pack short shader tokens into an atlas. The scene needs no fonts from the network.
+function makeAtlas(){
+ const art=document.createElement('canvas'),g=art.getContext('2d',{alpha:false});
+ art.width=2048;art.height=2048;
+ const parts=['0','1','0','1','0','1','0','1','{','}','<','>','+','*','/','=',';','&','#','%','[',']','_','|','0x','()','++','=>','!=','</','::','&&','{}','<<','//','==','/*','01','10','||','0xFF','void','101','110','vec3','vec2','sin','cos','for','if','1.0','0.0','tau','int','f(x)','u,v','0xA','1011','0101','*ptr','>>1','0x01','[i]','i++','float','0x2A','exp(x)','0.125','010010','u+=dt','0x7F','return','1.0/r','vec4()','a*b+c','0x00','0b1101','r<=1','0.5f','{x,y}','uniform','discard','gl_Frag','vec3(p)','0x3F80','1.0/r;','01001010','return u','x += v;','float r;','0xA0C4','p.xy *=','sin(t);','a[i++]','0xFF00','dFdx(p)','r > 0.0','cos(phi)','float u','vec2 uv;','0x1.Fp2','0x0000'];
+ g.font='bold 53px Menlo,Consolas,monospace';
+ g.textAlign='center';g.textBaseline='alphabetic';
+ parts.forEach((line,i)=>{
+  g.fillStyle='#fff';
+  for(let j=0;j<line.length;j++)g.fillText(line[j],i%8*256+16+j*32,(i>>3)*64+50,31);
+ });
+ const map=texture(2048,2048);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,art);
+ return {map:mip(map),parts};
+}
+const bodyVertex=`#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D projectRay;
+uniform float clock,az,tilt,roll,zoom;
+uniform vec2 res;
+layout(location=0) in vec4 orbit;
+layout(location=1) in vec4 detail;
+layout(location=2) in vec4 paint;
+out vec2 uv;
+flat out vec4 stroke;
+flat out vec4 flux;
+const float PI=3.14159265359;
+const float TAU=2.*PI;
+mat2 rot(float a){float c=cos(a),s=sin(a);return mat2(c,s,-s,c);}
+vec2 project(float a,float r,float z,bool back){
+ vec3 d=normalize(vec3(sin(a),z,cos(a)));
+ d.yz=rot(tilt)*d.yz;
+ float th=acos(clamp(d.z,-1.,1.));
+ float phase=back?TAU-th:th;
+ float u=(phase/TAU*512.+.5)/513.;
+ float v=(log(r/2.3)/log(22./2.3)*255.+.5)/256.;
+ float b=dot(textureLod(projectRay,vec2(u,v),0.).rg,vec2(65280.,255.)*24./65535.);
+ return (back?-b:b)*d.xy/max(length(d.xy),.0001);
+}
+void main(){
+ int c=gl_VertexID;
+ vec2 corner=vec2(float(c>>1)*.25,float(c&1));
+ uv=corner;
+ float r=orbit.x;
+ float w=orbit.w;
+ float t=clock*w;
+ float a=orbit.y+az+t;
+ float lift=orbit.z+.009*sin(a*3.+r*2.1)+.006*sin(a*5.-r*2.+clock*.61);
+ bool secondary=paint.w>.5;
+ vec2 center=project(a,r,lift,secondary);
+ vec2 next=project(a+.009,r,lift,secondary);
+ vec2 prev=project(a-.009,r,lift,secondary);
+ vec2 dst=next-prev;
+ float mag=length(dst)/(.018*r);
+ vec2 tangent=dst/max(length(dst),.00001);
+ float axis=cos(a);
+ float h=detail.z*(1.+.12*axis)*(secondary?.62:1.);
+ float stretch=clamp(sqrt(mag),.65,1.24);
+ float len=h*detail.y*.54*stretch;
+ float fade=smoothstep(.05,.43,mag)*(1.-smoothstep(7.,22.,mag));
+ // Very strongly magnified images become light trails at the caustic.
+ float edge=smoothstep(0.,.04,length(center));
+ float flick=.67+.33*sin(orbit.y*123.4+clock*paint.x);
+ float wave=.43+.57*smoothstep(-.8,.7,sin(r*18.+a*4.+orbit.y*1.1+clock*.38));
+ float visible=detail.w*(.36+.64*flick)*wave*fade*edge;
+ if(secondary)visible*=.75*smoothstep(.13,.47,-center.y);
+ if(!secondary&&axis<0.)visible*=smoothstep(-.16,.16,center.y+abs(center.x)*.13);
+ float caustic=smoothstep(1.2,6.,mag);
+ float tail=paint.y*(1.-.38*caustic);
+ visible*=mix(1.,.56,smoothstep(0.,.8,axis))*mix(1.,1.35,smoothstep(1.,7.,mag));
+ if(detail.y>2.5)visible*=smoothstep(.07,.5,mag);
+ float component=(corner.x-.5)*len-(1.-corner.x)*tail;
+ float across=(corner.y-.5)*h;
+ // A five-point strip curves with the image around the photon orbit.
+ float kappa=(secondary?-1.:1.)*smoothstep(.62,2.6,mag)/max(1.8,length(center));
+ across+=.5*component*component*kappa;
+ component*=1.-min(.12,component*component*kappa*kappa/6.);
+ vec2 pos=center+tangent*component+vec2(-tangent.y,tangent.x)*across;
+ float ppm=zoom*min(res.y,res.x*.98)/14.2;
+ pos=rot(roll)*pos*ppm;
+ pos.y-=.059*min(res.y,res.x*.98);
+ gl_Position=vec4(pos*2./res,0.,1.);
+ stroke=vec4(detail.xy,tail/max(len,.0001),max(h*ppm,1.));
+ flux=vec4(visible,paint.z,axis,tangent.x);
+}`;
+const bodyFragment=`
+uniform sampler2D alphabet;
+flat in vec4 stroke;
+flat in vec4 flux;
+void main(){
+ float x=uv.x*(1.+stroke.z)-stroke.z;
+ float y=uv.y-.5;
+ float strength=flux.x;
+ float w=max(.055,.58/stroke.w);
+ float line=exp(-sq(y/w))*pow(uv.x,1.8);
+ float mask;
+ if(stroke.y<=.03){
+   mask=exp(-sq((uv.x-.94)*14.)-sq(y*3.5))+.53*line;
+ }else{
+   float idx=stroke.x;
+   vec2 glyph=vec2(clamp(x,0.,1.),1.-uv.y);
+   if(flux.w<0.)glyph=1.-glyph;
+   vec2 coord=vec2(mod(idx,8.)*256.,floor(idx/8.)*64.)+glyph*vec2(stroke.y*32.,64.);
+   float lod=clamp(log2(63./stroke.w)-.28,0.,4.);
+   float readable=smoothstep(.05,.28,abs(flux.w));
+   mask=x<0.?line*.38:mix(line*.73,textureLod(alphabet,coord/2048.,lod).r,readable);
+ }
+ vec3 hue=mix(vec3(.085,.265,1.),vec3(.18,1.,.80),flux.y);
+ hue=mix(hue,vec3(.86,1.,1.),smoothstep(.43,1.45,strength)*.88);
+ if(flux.y>1.)hue=vec3(1.,.54,.155);
+ frag=vec4(hue*(mask*strength)*.28,0.);
+}`;
+function particles(){
+ const {map,parts}=makeAtlas(),shader=program(bodyFragment,bodyVertex);
+ const vertices=[];
+ function seedOrbit(kind,back){
+  const dust=kind===0,tiny=kind===1,hero=kind===3;
+  const f=random(),theta=random()*PI*2;
+  const r=2.92+Math.pow(f,1.36)*(hero?12.6:dust?13.8:10.4);
+  const wave=Math.sin(theta*4+r*12.7)*.007;
+  const scatter=powRand(3)*(dust?.112:hero?.091:.058);
+  const z=wave+(random()-.5)*2*(.007+scatter);
+  const drift=(1.+.024*Math.sin(r*10.))*Math.pow(4./r,1.5)*.207;
+  const id=Math.floor(random()*(hero?parts.length-40:tiny?39:57)+(hero?40:0));
+  const h=(dust?.015+random()*.041:tiny?.061+random()*.07:hero?.20+random()*.125:.115+random()*.082);
+  const intensity=(dust?.11:tiny?.28:hero?.79:.53)*(.55+powRand(3)*5.4)*Math.pow(5./r,1.3);
+  const tail=dust?.018+powRand(4)*1.42:random()<.58?0.:powRand(1.9)*.29;
+  vertices.push(r,theta,z,drift,id,dust?.022:parts[id].length,h,intensity,.51+random()*2.7,tail,random()<(dust?.046:.019)?1.1:random(),Number(back))
+ }
+ function powRand(k){return Math.pow(random(),k)}
+ for(let kind=0;kind<4;kind++){
+  const count=[26300,6200,1300,90][kind];
+  for(let j=0;j<count;j++)seedOrbit(kind,j%5===0)
+ }
+ const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+ gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.STATIC_DRAW);
+ for(let i=0;i<3;i++){
+  gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,4,gl.FLOAT,false,48,i*16);gl.vertexAttribDivisor(i,1)
+ }
+ gl.bindVertexArray(null);
+ return {map,draw:(out,state,projectRay)=>{
+  gl.bindVertexArray(vao);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,out.f);
+  gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
+  pass(shader,out,{alphabet:map,projectRay},state,vertices.length/12);
+  gl.disable(gl.BLEND);gl.bindVertexArray(null)
+ }}
+}
+
+function renderer(){
+ seed=83719;
+ const [table,projectRay]=orbitTable();
+ const data=new Uint8Array(256*256*2);
+ for(let j=0;j<data.length;j++)data[j]=random()*256;
+ const grain=texture(256,256,data,gl.UNSIGNED_BYTE,true,gl.RG);
+ const small=texture(32,256,data.subarray(0,32*256*2),gl.UNSIGNED_BYTE,true,gl.RG);
+ const gas=target(2048,2048,true),sky=target(4096,2048,true);
+ const main=program(sceneSource),blur=program(blurSource),finish=program(finishSource);
+ pass(program(gasSource),gas,{grain:small});mip(gas);
+ pass(program(skySource),sky,{grain});mip(sky);
+ const sparks=particles();let field,levels=[];
+ return (W,H,state)=>{
+  if(!levels.length||screenCanvas.width!==W||screenCanvas.height!==H){
+   for(const a of levels){gl.deleteTexture(a.t);gl.deleteFramebuffer(a.f)}
+   if(field){gl.deleteTexture(field.t);gl.deleteFramebuffer(field.f)}
+   field=target(W,H);screenCanvas.width=W;screenCanvas.height=H;
+   levels=Array.from({length:8},(_,i)=>target(Math.max(W>>i,2),Math.max(H>>i,2)))
+  }
+  sparks.draw(field,{res:[W,H],...state},projectRay);
+  pass(main,levels[0],{orbits:table,gas,sky,field,alphabet:sparks.map},{res:[W,H],...state});
+  const maps={src:levels[0],grain};
+  for(let j=0;j<7;j++){
+   const src=levels[j];maps['b'+j]=levels[j+1];
+   pass(blur,levels[j+1],{src},{pixel:[1.35/src.w,1.35/src.h],first:Number(j===0)})
+  }
+  pass(finish,null,maps,{res:[W,H],zoom:state.zoom,amber:state.amber||0})
+ }
+}
+// A small free orbit is added to the user-controlled camera.
+const mobile=matchMedia('(pointer:coarse)').matches;
+const reduced=matchMedia('(prefers-reduced-motion:reduce)').matches;
+const home={tilt:.111,az:0,roll:.192,zoom:1.115};
+let amber=0;
+let camera={...home},goal={...home},time=0,drift=0,paused=reduced;
+let draw,raf=0,last=0,delay=0,frames=0,elapsed=0,limit=mobile?1500000:3350000;
+const pointers=new Map();
+function view(cam,t,d){
+ return {clock:t,amber,
+  tilt:clamp(cam.tilt+.031*Math.sin(d*.172),.028,1.552),
+  roll:cam.roll+.049*Math.sin(d*.124),
+  az:cam.az+.007*d,
+  zoom:cam.zoom*(1.+.04*Math.sin(d*.155))};
+}
+function frame(now){
+ raf=0;
+ if(!draw||document.hidden)return;
+ const delta=last?(now-last)*.001:0;last=now;
+ const dt=clamp(delta,0,.06);
+ if(!paused){time+=dt;if(!pointers.size)drift+=dt}
+ let moving=false;
+ for(const k in camera){
+  const diff=goal[k]-camera[k];
+  if(Math.abs(diff)>.000012){camera[k]+=diff*(1-Math.exp(-dt*12));moving=true}
+  else camera[k]=goal[k]
+ }
+ const scale=Math.min(Math.max(devicePixelRatio,1.25),Math.sqrt(limit/(innerWidth*innerHeight)),4096/Math.max(innerWidth,innerHeight));
+ draw(Math.max(2,Math.round(innerWidth*scale)),Math.max(2,Math.round(innerHeight*scale)),view(camera,time,drift));
+ if(!paused&&delta>0&&delta<.15){
+  elapsed+=delta;frames++;
+  if(frames===90){
+   if(elapsed>2.46&&limit>900000&&innerWidth*innerHeight*scale*scale>850000)limit=Math.max(830000,Math.floor(innerWidth*innerHeight*scale*scale*.72));
+   frames=elapsed=0
+  }
+ }
+ if(moving||!paused)wake();else last=0
+}
+function wake(){if(draw&&!raf&&!document.hidden)raf=requestAnimationFrame(frame)}
+function show(){
+ clearTimeout(delay);document.body.classList.remove('idle');
+ if(!paused)delay=setTimeout(()=>document.body.classList.add('idle'),2800)
+}
+function playIcon(){
+ $('#play path').setAttribute('d',paused?'M7 4l13 8-13 8z':'M8 5v14M16 5v14');
+ $('#play').setAttribute('aria-label',paused?'播放':'暂停')
+}
+function toggle(){paused=!paused;playIcon();show();wake()}
+function reset(){
+ const current=view(camera,time,drift);
+ camera={tilt:current.tilt,roll:current.roll,az:Math.atan2(Math.sin(current.az),Math.cos(current.az)),zoom:current.zoom};
+ drift=0;goal={...home};show();wake()
+}
+async function fullscreen(){
+ try{
+  if(document.fullscreenElement)await document.exitFullscreen();
+  else await document.documentElement.requestFullscreen()
+ }catch{notice.textContent='浏览器未允许全屏，可使用系统全屏按钮。';setTimeout(()=>notice.textContent='',2600)}
+ show()
+}
+function zoom(mult){goal.zoom=clamp(goal.zoom*mult,.63,2.65);wake()}
+function orbit(dx,dy){
+ goal.az-=dx*3.6;
+ goal.roll=clamp(goal.roll+dx*.74,-1.35,1.35);
+ goal.tilt=clamp(goal.tilt-dy*1.85,.036,1.525);wake()
+}
+function separation(){
+ const [a,b]=pointers.values();return Math.max(3,Math.hypot(a.x-b.x,a.y-b.y))
+}
+screenCanvas.onpointerdown=e=>{
+ screenCanvas.setPointerCapture(e.pointerId);pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});show()
+};
+screenCanvas.onlostpointercapture=e=>pointers.delete(e.pointerId);
+screenCanvas.onpointermove=e=>{
+ if(!pointers.has(e.pointerId)){show();return}
+ const prev=pointers.get(e.pointerId),dist=pointers.size===2?separation():0;
+ pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+ if(dist)zoom(separation()/dist);
+ else if(pointers.size===1)orbit((e.clientX-prev.x)/innerWidth,(e.clientY-prev.y)/innerHeight)
+};
+screenCanvas.onwheel=e=>{e.preventDefault();zoom(Math.exp(-clamp(e.deltaY*(e.deltaMode?16:1),-180,180)*.00135))};
+screenCanvas.ondblclick=reset;
+if(mobile)$('#hint').textContent='拖动环视　双指缩放';
+function palette(){
+ amber=1-amber;
+ $('#palette').setAttribute('aria-label',amber?'切换青蓝色':'切换琥珀色');show();wake()
+}
+$('#palette').onclick=palette;
+$('#play').onclick=toggle;$('#reset').onclick=reset;$('#full').onclick=fullscreen;
+if(!document.fullscreenEnabled)$('#full').hidden=true;
+document.querySelectorAll('button').forEach(btn=>btn.addEventListener('click',e=>{if(e.detail)btn.blur()}));
+$('nav').onpointermove=show;
+document.onfullscreenchange=()=>$('#full').setAttribute('aria-label',document.fullscreenElement?'退出全屏':'全屏');
+document.onkeydown=e=>{
+ if(e.metaKey||e.ctrlKey||e.altKey||e.target.tagName==='BUTTON'&&e.code==='Space')return;
+ switch(e.code){
+ case 'Space':if(!e.repeat)toggle();break;
+ case 'KeyC':if(!e.repeat)palette();break;
+ case 'KeyR':reset();break;
+ case 'KeyF':if(!e.repeat&&document.fullscreenEnabled)fullscreen();break;
+ case 'KeyH':clearTimeout(delay);document.activeElement.blur();document.body.classList.toggle('idle');break;
+ case 'ArrowLeft':orbit(-.045,0);break;
+ case 'ArrowRight':orbit(.045,0);break;
+ case 'ArrowUp':orbit(0,-.045);break;
+ case 'ArrowDown':orbit(0,.045);break;
+ case 'Equal':case 'NumpadAdd':zoom(1.12);break;
+ case 'Minus':case 'NumpadSubtract':zoom(1/1.12);break;
+ default:return
+ }
+ e.preventDefault()
+};
+window.onresize=()=>{frames=elapsed=0;wake()};
+document.onvisibilitychange=()=>{last=0;wake()};
+function boot(){
+ try{
+  if(!gl)throw Error("WebGL 2 unavailable");
+  draw=renderer();notice.textContent='';$('nav').hidden=false;
+  playIcon();show();wake()
+ }catch(error){
+  console.error(error);$('nav').hidden=true;
+  notice.textContent='此画面需要 WebGL 2。请开启浏览器的图形加速后重新打开。'
+ }
+}
+screenCanvas.addEventListener('webglcontextlost',e=>{
+ e.preventDefault();draw=null;notice.textContent='图形设备已断开，正在等待恢复。'
+});
+screenCanvas.addEventListener('webglcontextrestored',boot);
+boot();
+</script>
+</html>
